@@ -8,7 +8,7 @@ import { useMarket } from './lib/useMarket.js'
 import { catalogFor } from './lib/catalog.js'
 import { practice, routesFor, bundle } from './lib/plan.js'
 import { KEY, backup, loadBook, newBook, readKey, restore, saveBook, saveKey } from './lib/storage.js'
-import { request, date, qty } from './lib/api.js'
+import { requestAI, date, qty } from './lib/api.js'
 
 const practiceOnly = !!document.querySelector('meta[name="practice-only"]')
 function initial() {
@@ -156,7 +156,7 @@ export default function App() {
     setAttempt({ scan, loading: true })
     try {
       const data = bundle(p, league, hist, scan, catalog.name)
-      const pick = await request('review', { model: book.model, data }, apiKey)
+      const pick = await requestAI('review', { model: book.model, data }, apiKey)
       if (id !== reviewId.current) return
       if (stale()) {
         tick((n) => n + 1)

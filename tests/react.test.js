@@ -2,9 +2,13 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { JSDOM } from 'jsdom'
+import { IDBFactory } from 'fake-indexeddb'
 import { setTimeout as delay } from 'node:timers/promises'
 import { KEY, backup, newBook, restore } from '../src/lib/storage.js'
-import { origin, diagnostic, openAI } from '../server/api.js'
+import { origin } from '../server/api.js'
+import { diagnostic, openAI } from '../src/lib/openai.js'
+import { D, X, H } from '../src/lib/engine.js'
+import { latest } from '../src/lib/plan.js'
 
 const secret = 'sk-synthetic-key-local-000000000'
 const html = readFileSync(new URL('../dist/index.html', import.meta.url), 'utf8')
@@ -12,12 +16,17 @@ const script = readFileSync(
   new URL('../dist' + html.match(/src="(\/assets\/[^"]+.js)"/)[1], import.meta.url),
   'utf8',
 )
-async function launch(previous = {}) {
-  const app = new JSDOM(html, { url: origin, runScripts: 'outside-only', pretendToBeVisual: true })
+async function launch(previous = {}, { url = origin, respond, db, now } = {}) {
+  const app = new JSDOM(html, { url, runScripts: 'outside-only', pretendToBeVisual: true })
   const { window: w } = app,
     doc = w.document,
     requests = []
   for (const [k, v] of Object.entries(previous)) w.localStorage.setItem(k, v)
+  if (db) w.indexedDB = db
+  if (now) w.Date.now = () => now
+  // Match the browser's abort signals, including AbortSignal.any for proxy timeouts.
+  w.AbortController = AbortController
+  w.AbortSignal = AbortSignal
   // jsdom 23 exposes HTMLDialogElement without the native modal methods.
   w.HTMLDialogElement.prototype.showModal ??= function () {
     this.open = true
@@ -27,6 +36,7 @@ async function launch(previous = {}) {
   }
   w.fetch = async (path, options) => {
     requests.push({ path, ...options })
+    if (respond) return respond(path, options)
     const reply =
       path === '/api/models'
         ? { models: ['gpt-4.1-mini', 'gpt-5-mini'] }
@@ -239,7 +249,7 @@ test('Windows v1 backup imports with automatic calls off and strips unrelated pr
   assert.equal(restored.book.auto, false)
   assert(!JSON.stringify(restored).includes(secret))
 })
-test('Server sends key to OpenAI only, validates route IDs, redacts upstream errors', async () => {
+test('OpenAI client validates route IDs and redacts upstream errors', async () => {
   const sent = async (url, opts) => {
     assert.equal(url, 'https://api.openai.com/v1/responses')
     assert.equal(opts.headers.Authorization, 'Bearer ' + secret)
@@ -273,4 +283,155 @@ test('Server sends key to OpenAI only, validates route IDs, redacts upstream err
   assert(!msg.includes(secret))
   assert.match(msg, /model_not_found/)
   assert.match(msg, /req_test/)
+})
+
+const hosted = 'https://poe2trade.netlify.app'
+const modelsUrl = 'https://api.openai.com/v1/models'
+const responsesUrl = 'https://api.openai.com/v1/responses'
+
+function mockExchange(hour, league) {
+  return Response.json({
+    next_change_id: hour + 3600,
+    markets: [{ league, market_pair: [X, D], volume_traded: { [X]: 80000, [D]: 400 } }],
+  })
+}
+
+async function waitForSync(site) {
+  for (let i = 0; i < 160; i++) {
+    if (site.text().includes('Sync rates') && !site.text().includes('Loading saved rates')) return
+    await delay(50)
+  }
+  assert.fail('Sync did not finish. ' + site.text().slice(0, 240))
+}
+
+test('Hosted sync caches each proxied hour and item names across refreshes and reloads', async () => {
+  const db = new IDBFactory()
+  const hour = latest()
+  const league = newBook().league
+  const respond = (path) => {
+    if (path === '/api/names')
+      return new Response('["Metadata/Items/Currency/' + X + '"] = "Sample item"')
+    const match = path.match(/^\/api\/market\/(\d+)$/)
+    return match ? mockExchange(+match[1], league) : new Response('', { status: 404 })
+  }
+  const options = { url: hosted, db, respond, now: hour + H + 60000 }
+  let site = await launch({ [KEY]: secret }, options)
+  try {
+    await waitForSync(site)
+    assert.match(site.text(), /Completed hours only/)
+    assert.deepEqual(
+      site.requests.map((r) => r.path),
+      [
+        ...[0, 1, 3, 6, 12, 24].map((offset) => '/api/market/' + (hour - offset * H) / 1000),
+        '/api/names',
+      ],
+    )
+    for (const r of site.requests) {
+      assert.equal(r.method, 'GET')
+      assert.equal(r.credentials, 'omit')
+      assert.equal(r.redirect, 'error')
+      assert.equal(r.headers?.Authorization, undefined)
+      assert.equal(r.body, undefined)
+    }
+    await site.click('Sync rates')
+    assert.match(site.text(), /Rates are up to date/)
+    assert.equal(site.requests.length, 7)
+    const saved = site.snapshot()
+    site.w.close()
+    site = await launch(saved, options)
+    await waitForSync(site)
+    assert.equal(site.requests.length, 0)
+    assert.match(site.text(), /Rates are up to date/)
+    await site.click('Markets')
+    assert.match(site.text(), /Sample item/)
+    await site.click('View')
+    assert.equal(site.doc.querySelectorAll('dialog tbody tr').length, 6)
+    await site.click('Close')
+    site.w.Date.now = () => options.now + H
+    await site.click('Sync rates')
+    await waitForSync(site)
+    assert.deepEqual(
+      site.requests.map((r) => r.path),
+      ['/api/market/' + (hour + H) / 1000],
+    )
+  } finally {
+    site.w.close()
+  }
+})
+
+test('Hosted model check and reviews send the saved key directly to OpenAI only', async () => {
+  const respond = (path) => {
+    if (path === modelsUrl) return Response.json({ data: [{ id: 'gpt-5-mini' }] })
+    if (path === responsesUrl)
+      return Response.json({
+        status: 'completed',
+        output: [
+          {
+            type: 'message',
+            content: [
+              {
+                type: 'output_text',
+                text: JSON.stringify({
+                  route: 0,
+                  reason: 'Wait for more volume.',
+                  check: 'Price',
+                  risk: 'Fees',
+                }),
+              },
+            ],
+          },
+        ],
+      })
+    return new Response('Missing proxy', { status: 404 })
+  }
+  const book = newBook()
+  const profile = book.profiles[book.league]
+  profile.bag = { [X]: 1000 }
+  profile.quotes = [{ a: X, b: D, pay: 800, get: 4, cost: 3200, ts: Date.now() }]
+  const site = await launch(
+    { 'divine-route.portfolio.v2': JSON.stringify(book) },
+    { url: hosted, respond },
+  )
+  try {
+    assert.match(site.text(), /Market service HTTP 404/)
+    await site.click('Settings')
+    site.type('[type=password]', secret)
+    await site.click('Save settings')
+    assert.equal(site.w.localStorage.getItem(KEY), secret)
+    await site.click('Check models')
+    assert.match(site.text(), /key lists the selected model/)
+    await site.click('Test review')
+    assert.match(site.text(), /Test passed/)
+    await site.click('Planner')
+    await site.click('Review market')
+    assert.match(site.text(), /Wait for more volume/)
+    const calls = site.requests.filter((r) => r.headers?.Authorization)
+    assert.deepEqual(
+      calls.map((r) => [r.method, r.path]),
+      [
+        ['GET', modelsUrl],
+        ['POST', responsesUrl],
+        ['POST', responsesUrl],
+      ],
+    )
+    for (const call of calls) {
+      assert.equal(call.headers.Authorization, 'Bearer ' + secret)
+      assert.equal(call.credentials, 'omit')
+      assert.equal(call.redirect, 'error')
+      assert.equal(call.cache, 'no-store')
+      assert(!call.body?.includes(secret))
+    }
+    const probe = JSON.parse(calls[1].body)
+    assert.deepEqual(JSON.parse(probe.input), { test: true, routes: [] })
+    const review = JSON.parse(calls[2].body)
+    assert.equal(review.store, false)
+    assert.equal(review.text.format.strict, true)
+    assert.equal(JSON.parse(review.input).routes.length, 1)
+    assert(!site.doc.body.innerHTML.includes(secret))
+    await site.click('Settings')
+    await site.click('Forget key')
+    assert.equal(site.w.localStorage.getItem(KEY), null)
+  } finally {
+    site.w.close()
+  }
 })

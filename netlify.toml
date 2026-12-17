@@ -1,0 +1,21 @@
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+# Each completed exchange hour has its own cacheable URL.
+[[redirects]]
+  from = "/api/market/:hour"
+  to = "https://web.poecdn.com/api/currency-exchange/poe2/:hour"
+  status = 200
+
+[[redirects]]
+  from = "/api/names"
+  to = "https://raw.githubusercontent.com/PathOfBuildingCommunity/PathOfBuilding-PoE2/dev/src/Data/CurrencyNames.lua"
+  status = 200
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    Content-Security-Policy = "default-src 'self'; connect-src 'self' https://api.openai.com; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "no-referrer"

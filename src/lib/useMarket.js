@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { decode, H, idOf, validID } from './engine.js'
-import { date, request } from './api.js'
+import { date, marketHour, itemNames } from './api.js'
 import { cache } from './storage.js'
 import { latest } from './plan.js'
 
@@ -8,6 +8,28 @@ export function mergeSamples(old, added) {
   const all = new Map(old.map((s) => [s.hour, s]))
   for (const s of added) all.set(s.hour, s)
   return [...all.values()].sort((a, b) => b.hour - a.hour).slice(0, 32)
+}
+
+// Backfill once. Keep two earlier samples for the recent median and five for the day's trend.
+function missingHours(data, hour) {
+  const saved = new Set(data.snapshots.map((s) => s.hour))
+  const previous = [...saved].filter((t) => t < hour && t >= hour - 24 * H)
+  const enoughHistory = previous.length >= 5 && previous.filter((t) => t >= hour - 3 * H).length >= 2
+  const offsets = enoughHistory ? [0, 1] : [0, 1, 3, 6, 12, 24]
+  return offsets.map((offset) => hour - offset * H).filter((t) => !saved.has(t))
+}
+
+async function refreshNames(data, signal) {
+  if (data.namedAt && Date.now() - data.namedAt < 7 * 24 * H) return data
+  const lua = await itemNames(signal)
+  const aliases = { ...data.aliases }
+  for (const m of lua.matchAll(
+    /\[\s*["'](Metadata\/Items\/[^"'\]]+)["']\s*\]\s*=\s*"([^"\r\n]{1,110})"/g,
+  )) {
+    const id = idOf(m[1])
+    if (validID(id)) aliases[id] = m[2]
+  }
+  return { ...data, aliases, namedAt: Date.now() }
 }
 
 export function useMarket(enabled) {
@@ -18,7 +40,7 @@ export function useMarket(enabled) {
   const current = useRef(market),
     active = useRef(null),
     ready = useRef(false)
-  const lastAttempt = useRef(0)
+  const retryAfter = useRef(0)
   function update(value) {
     current.current = value
     setMarket(value)
@@ -29,6 +51,7 @@ export function useMarket(enabled) {
   function replace(data) {
     active.current?.abort()
     active.current = null
+    retryAfter.current = 0
     ready.current = true
     setBusy(false)
     update(data)
@@ -40,53 +63,44 @@ export function useMarket(enabled) {
     const { signal } = controller
     active.current = controller
     setBusy(true)
-    lastAttempt.current = Date.now()
-    let data = current.current,
-      added = []
+    const data = current.current
+    const added = []
     const hour = latest()
+    const targets = missingHours(data, hour)
     try {
-      for (const offset of [0, 1, 3, 6, 12, 24]) {
-        const target = hour - offset * H
-        if (data.snapshots.some((s) => s.hour === target)) continue
-        if (added.length) await new Promise((r) => setTimeout(r, 1050))
+      for (const [i, target] of targets.entries()) {
+        if (i) await new Promise((r) => setTimeout(r, 1050))
         if (signal.aborted) return
         setStatus('Loading hour ending ' + date(target + H) + '…')
-        const raw = await request('market', { hour: target / 1000 }, '', signal)
-        if (raw.next_change_id === target / 1000) continue
+        const raw = await marketHour(target / 1000, signal)
+        if (raw.next_change_id === target / 1000) {
+          // At the end of the feed, wait for the next hour before polling again.
+          if (target === hour) retryAfter.current = hour + 2 * H
+          continue
+        }
         added.push(decode(raw, target))
       }
+      if (signal.aborted) return
+      if (added.length) update({ ...data, snapshots: mergeSamples(data.snapshots, added) })
+      setStatus(
+        current.current.snapshots.some((s) => s.hour === hour)
+          ? targets.length
+            ? 'Completed hours only.'
+            : 'Rates are up to date.'
+          : 'Latest hour pending.',
+      )
+      const cached = current.current
+      const named = await refreshNames(cached, signal).catch(() => cached)
+      if (!signal.aborted && named !== cached) update(named)
     } catch (e) {
-      if (!signal.aborted)
-        setStatus('Sync failed. ' + e.message + ' Use Markets to import a GGG JSON file.')
-      if (!added.length) return
+      if (signal.aborted) return
+      if (added.length) update({ ...data, snapshots: mergeSamples(data.snapshots, added) })
+      retryAfter.current = Math.min(Date.now() + 15 * 60000, hour + 2 * H)
+      setStatus('Sync failed. ' + e.message + ' Use Markets to import a GGG JSON file.')
     } finally {
       if (!signal.aborted) {
-        if (added.length) {
-          data = { ...data, snapshots: mergeSamples(data.snapshots, added) }
-          update(data)
-        }
         active.current = null
         setBusy(false)
-      }
-    }
-    if (signal.aborted) return
-    setStatus(
-      data.snapshots.some((s) => s.hour === hour) ? 'Completed hours only.' : 'Latest hour pending.',
-    )
-    if (!data.namedAt || Date.now() - data.namedAt > 7 * 24 * H) {
-      try {
-        const { lua } = await request('names', {}, '', signal)
-        if (current.current !== data || signal.aborted) return
-        const aliases = { ...data.aliases }
-        for (const m of lua.matchAll(
-          /\[\s*["'](Metadata\/Items\/[^"'\]]+)["']\s*\]\s*=\s*"([^"\r\n]{1,110})"/g,
-        )) {
-          const id = idOf(m[1])
-          if (validID(id)) aliases[id] = m[2]
-        }
-        update({ ...data, aliases, namedAt: Date.now() })
-      } catch {
-        /* Rate IDs remain usable without optional labels. */
       }
     }
   }
@@ -108,7 +122,7 @@ export function useMarket(enabled) {
     start()
     const timer = setInterval(() => {
       if (
-        Date.now() - lastAttempt.current > 15 * 60000 &&
+        Date.now() >= retryAfter.current &&
         !current.current.snapshots.some((s) => s.hour === latest())
       )
         sync()

@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { request } from '../lib/api.js'
+import { requestAI } from '../lib/api.js'
 import Dialog from './Dialog.jsx'
 
 const recommended = ['gpt-5-mini', 'gpt-4.1-mini', 'gpt-4o-mini', 'gpt-5-nano']
@@ -31,7 +31,7 @@ export default function Settings({ apiKey, book, onSave, onForget, onExport, onI
     setBusy(true)
     setStatus(probe ? 'Testing review…' : 'Looking up models…')
     try {
-      const r = await request(
+      const r = await requestAI(
         probe ? 'test-review' : 'models',
         probe ? { model: model.trim() } : {},
         key,
@@ -90,8 +90,8 @@ export default function Settings({ apiKey, book, onSave, onForget, onExport, onI
               />
             </label>
             <p>
-              {apiKey ? 'Key saved in this browser.' : 'No saved key.'} Local storage keeps the key in
-              plain text on this browser profile. Backups exclude it.
+              {apiKey ? 'Key saved in this browser.' : 'No saved key.'} Scripts on this site can read
+              saved keys in plain text from local storage. Use a trusted device. Backups exclude the key.
             </p>
             <label className="field">
               Model
