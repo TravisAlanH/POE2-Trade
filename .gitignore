@@ -1,0 +1,20 @@
+# Dependencies and generated output
+node_modules/
+.vite/
+/dist/
+/DivineRoute-Preview.html
+coverage/
+
+# Local configuration
+.env
+.env.*
+!.env.example
+*.local
+
+# Logs and editor files
+*.log
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini

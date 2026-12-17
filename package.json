@@ -1,0 +1,27 @@
+{
+  "name": "divine-route-poe2",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "postbuild": "node scripts/preview.js",
+    "start": "node server/start.js",
+    "preview": "node server/start.js",
+    "test": "node --test tests/engine.test.js tests/react.test.js"
+  },
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
+  },
+  "dependencies": {
+    "react": "19.2.7",
+    "react-dom": "19.2.7"
+  },
+  "devDependencies": {
+    "vite": "7.3.7",
+    "@vitejs/plugin-react": "5.2.0",
+    "jsdom": "23.0.1",
+    "prettier": "3.9.8"
+  }
+}
